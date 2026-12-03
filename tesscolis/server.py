@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Tesscolis : les colis en cours, avec le nom de l'article et sa photo tirés du mail d'expédition.
+
+- Home Assistant écrit « entry_id|uid|n°,n° » dans input_text.tesscolis_mail quand un mail d'expédition arrive
+  (après avoir ajouté les numéros à 17TRACK).
+- Tesscolis lit ce mail (imap.fetch / imap.fetch_part), garde le nom de l'article et la photo,
+  suit le statut dans 17TRACK et publie sensor.tesscolis pour le tableau de bord.
+Python standard uniquement.
+"""
+import base64
+import datetime as dt
+import html as htmlmod
+import json
+import os
+import quopri
+import re
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DATA = "/data" if os.path.isdir("/data") else os.path.join(BASE, "data")
+os.makedirs(DATA, exist_ok=True)
+DB_PATH = os.path.join(DATA, "colis.json")
+LOCK = threading.RLock()
+HA_URL = "http://supervisor/core" if os.environ.get("SUPERVISOR_TOKEN") else os.environ.get("HA_URL", "")
+HA_TOKEN = os.environ.get("SUPERVISOR_TOKEN") or os.environ.get("HA_TOKEN", "")
+MAIL_ENT = "input_text.tesscolis_mail"
+
+try:
+    with open("/data/options.json", encoding="utf-8") as f:
+        TRACK_ENTRY = (json.load(f).get("track_entry") or "").strip()
+except (OSError, ValueError):
+    TRACK_ENTRY = os.environ.get("TRACK_ENTRY", "")
+
+IMG_SKIP = ("logo", "icon", "pixel", "spacer", "tracking", "facebook", "instagram", "twitter", "youtube", "tiktok",
+            "pinterest", "linkedin", "badge", "appstore", "app-store", "google-play", "googleplay", "banner", "header",
+            "footer", "social", "arrow", "picto", "/open", "beacon", "1x1", "blank", "gstatic", "star")
+PRODUCT_HOSTS = ("media-amazon.com/images/i/", "images-amazon", "vinted.net", "cdiscount", "alicdn", "temu", "kwcdn",
+                 "leroymerlin", "fnac-static", "boulanger", "decathlon", "shein", "ltwebstatic", "zalando", "ztat",
+                 "leboncoin", "gemo", "bambulab")
+STATUS_FR = {"Delivered": "Livré", "In Transit": "En route", "InTransit": "En route", "Ready to be Picked Up": "À retirer",
+             "Not Found": "En attente d'infos", "NotFound": "En attente d'infos", "Expired": "Expiré",
+             "Undelivered": "Non livré", "Alert": "Problème", "PickUp": "À retirer", "OutForDelivery": "En livraison"}
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def now():
+    return dt.datetime.now()
+
+
+def load():
+    try:
+        with open(DB_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    d.setdefault("parcels", [])
+    d.setdefault("last_mail", "")
+    return d
+
+
+def save(d):
+    tmp = DB_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, DB_PATH)
+
+
+def ha(method, path, payload=None, timeout=30):
+    req = urllib.request.Request(HA_URL + path, method=method,
+                                 data=json.dumps(payload).encode() if payload is not None else None,
+                                 headers={"Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        b = r.read()
+        return json.loads(b) if b else None
+
+
+def service(domain, name, data):
+    r = ha("POST", f"/api/services/{domain}/{name}?return_response", data)
+    return (r or {}).get("service_response", r) or {}
+
+
+# ---------------------------------------------------------------- lecture du mail
+def decode_part(r):
+    data = r.get("part_data") or ""
+    enc = (r.get("content_transfer_encoding") or "").lower()
+    try:
+        raw = quopri.decodestring(data.encode("latin-1", "ignore")) if "quoted" in enc else \
+            base64.b64decode(data) if "base64" in enc else data.encode("utf-8", "ignore")
+    except Exception:
+        raw = data.encode("utf-8", "ignore")
+    for cs in ("utf-8", "latin-1"):
+        try:
+            return raw.decode(cs)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "ignore")
+
+
+def photo_from_html(h):
+    """Première vraie photo de produit du mail + son texte alternatif (les logos et pictos sont ignorés)."""
+    best = None
+    for m in re.finditer(r"<img\b[^>]*>", h, re.I):
+        tag = m.group(0)
+        src = re.search(r'src\s*=\s*["\']([^"\']+)', tag, re.I)
+        if not src:
+            continue
+        url = htmlmod.unescape(src.group(1))
+        low = url.lower()
+        if not low.startswith("http") or any(k in low for k in IMG_SKIP):
+            continue
+        w = re.search(r'width\s*=\s*["\']?(\d+)', tag, re.I)
+        hh = re.search(r'height\s*=\s*["\']?(\d+)', tag, re.I)
+        if (w and int(w.group(1)) < 60) or (hh and int(hh.group(1)) < 60):
+            continue
+        alt = re.search(r'alt\s*=\s*["\']([^"\']*)', tag, re.I)
+        alt = htmlmod.unescape(alt.group(1)).strip() if alt else ""
+        score = (3 if any(k in low for k in PRODUCT_HOSTS) else 0) + (1 if len(alt) > 8 else 0)
+        if best is None or score > best[0]:
+            best = (score, url, alt)
+            if score >= 4:
+                break
+    return (best[1], best[2]) if best else ("", "")
+
+
+def description(subject, text, alt):
+    if alt and len(alt) > 8 and not re.search(r"logo|amazon|vinted|colissimo", alt, re.I):
+        return alt[:90]
+    for pat in (r"«\s*([^»]{6,90})\s*»", r"\bpour (?:l'article )?([^\n.]{6,90})", r"Article\s*:\s*([^\n]{4,90})"):
+        m = re.search(pat, subject + "\n" + (text or ""))
+        if m:
+            return m.group(1).strip()
+    sub = re.sub(r"^(\s*(fwd?|tr|re|fw)\s*:\s*)+", "", subject, flags=re.I).strip()
+    return sub[:90] or "Colis"
+
+
+def read_mail(entry, uid):
+    r = service("imap", "fetch", {"entry": entry, "uid": uid})
+    subject, text, sender = r.get("subject", ""), r.get("text", ""), r.get("sender", "")
+    img = alt = ""
+    for key, part in (r.get("parts") or {}).items():
+        if (part.get("content_type") or "").lower() == "text/html":
+            img, alt = photo_from_html(decode_part(service("imap", "fetch_part", {"entry": entry, "uid": uid, "part": key})))
+            break
+    shop = re.sub(r"\s*<.*>", "", sender).replace('"', "").strip() or sender
+    return {"subject": subject, "desc": description(subject, text, alt), "image": img, "shop": shop[:40]}
+
+
+def poll_mail():
+    try:
+        val = ha("GET", f"/api/states/{MAIL_ENT}", timeout=5)["state"]
+    except Exception:
+        return
+    with LOCK:
+        d = load()
+    if not val or val.count("|") < 2 or val == d["last_mail"]:
+        return
+    entry, uid, nums = val.split("|", 2)
+    nums = [n.strip() for n in nums.split(",") if n.strip()]
+    try:
+        info = read_mail(entry, uid)
+    except Exception as e:
+        log("mail :", e)
+        info = {"subject": "", "desc": "Colis", "image": "", "shop": ""}
+    with LOCK:
+        d = load()
+        d["last_mail"] = val
+        for n in nums:
+            old = next((x for x in d["parcels"] if x["tracking"] == n), None)
+            if old:
+                if info["image"] and not old.get("image"):
+                    old["image"] = info["image"]
+                continue
+            d["parcels"].append(dict(info, tracking=n, added=now().isoformat(timespec="minutes"),
+                                     status="En attente d'infos", info=""))
+        save(d)
+    log("colis :", nums, info["desc"])
+    publish()
+
+
+def refresh_status():
+    with LOCK:
+        d = load()
+    if not d["parcels"] or not TRACK_ENTRY:
+        return
+    try:
+        pk = {p["tracking_number"]: p for p in service("seventeentrack", "get_packages",
+                                                       {"config_entry_id": TRACK_ENTRY}).get("packages", [])}
+    except Exception as e:
+        log("17TRACK :", e)
+        return
+    with LOCK:
+        d = load()
+        keep = []
+        for x in d["parcels"]:
+            p = pk.get(x["tracking"])
+            if p:
+                x["status"] = STATUS_FR.get(p.get("status"), p.get("status") or x["status"])
+                x["info"] = p.get("info_text") or ""
+                if x["status"] == "Livré" and not x.get("delivered"):
+                    x["delivered"] = now().isoformat(timespec="minutes")
+            if x.get("delivered") and now() - dt.datetime.fromisoformat(x["delivered"]) > dt.timedelta(days=2):
+                continue
+            if now() - dt.datetime.fromisoformat(x["added"]) > dt.timedelta(days=60):
+                continue
+            keep.append(x)
+        d["parcels"] = keep
+        save(d)
+    publish()
+
+
+def publish():
+    """sensor.tesscolis = nombre de colis pas encore livrés ; la liste complète est dans l'attribut « colis »."""
+    with LOCK:
+        d = load()
+    ps = sorted(d["parcels"], key=lambda x: x["added"], reverse=True)
+    try:
+        ha("POST", "/api/states/sensor.tesscolis", {
+            "state": len([x for x in ps if x.get("status") != "Livré"]),
+            "attributes": {"friendly_name": "Colis en cours", "icon": "mdi:package-variant-closed",
+                           "unit_of_measurement": "colis",
+                           "colis": [{k: x.get(k, "") for k in ("desc", "image", "shop", "status", "info", "tracking", "added")}
+                                     for x in ps]}}, timeout=10)
+    except Exception as e:
+        log("capteur :", e)
+
+
+def loop():
+    last_status, last_pub = 0, 0
+    while True:
+        try:
+            poll_mail()
+            if time.time() - last_status > 600:
+                last_status = time.time()
+                refresh_status()
+            if time.time() - last_pub > 300:  # le capteur disparaît au redémarrage de HA : on le republie
+                last_pub = time.time()
+                publish()
+        except Exception as e:
+            log("boucle :", e)
+        time.sleep(20)
+
+
+# ---------------------------------------------------------------- page web (onglet Tesscolis)
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        b = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        p = urlparse(self.path).path.rstrip("/") or "/"
+        if p in ("/", "/index.html"):
+            with open(os.path.join(BASE, "web", "index.html"), "rb") as f:
+                return self._send(200, f.read(), "text/html; charset=utf-8")
+        if p == "/api/parcels":
+            with LOCK:
+                return self._send(200, sorted(load()["parcels"], key=lambda x: x["added"], reverse=True))
+        self._send(404, {"ok": False})
+
+    def do_POST(self):
+        p = urlparse(self.path).path.rstrip("/")
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}") if n < 100000 else {}
+        except ValueError:
+            body = {}
+        if p == "/api/remove":
+            with LOCK:
+                d = load()
+                d["parcels"] = [x for x in d["parcels"] if x["tracking"] != body.get("tracking")]
+                save(d)
+            publish()
+            return self._send(200, {"ok": True})
+        if p == "/api/refresh":
+            refresh_status()
+            return self._send(200, {"ok": True})
+        self._send(404, {"ok": False})
+
+
+def main():
+    threading.Thread(target=loop, daemon=True).start()
+    log("Tesscolis démarré")
+    ThreadingHTTPServer(("0.0.0.0", 8097), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

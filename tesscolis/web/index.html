@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tesscolis</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0}
+.wrap{max-width:900px;margin:0 auto;padding:18px}
+h1{font-size:1.5rem;margin:0 0 14px}h1 span{color:#fbbf24}
+.bar{display:flex;gap:10px;align-items:center;margin-bottom:14px}
+button{border:0;border-radius:10px;padding:9px 14px;font-weight:600;cursor:pointer;background:#1e293b;color:#e2e8f0}
+.card{display:flex;gap:14px;align-items:center;background:#1e293b;border-radius:16px;padding:12px;margin-bottom:10px}
+.card img,.ph{width:72px;height:72px;border-radius:12px;object-fit:contain;background:#fff;flex:none}
+.ph{display:grid;place-items:center;font-size:2rem;background:#334155}
+.mid{flex:1;min-width:0}.name{font-weight:700;font-size:1.05rem}.sub{color:#94a3b8;font-size:.88rem;margin-top:4px}
+.tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.78rem;font-weight:700;background:#fbbf2433;color:#fcd34d}
+.tag.ok{background:#4ade8033;color:#86efac}.tag.pb{background:#f8717133;color:#fca5a5}
+.empty{color:#94a3b8;text-align:center;padding:40px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📦 Tess<span>colis</span></h1>
+  <div class="bar"><button onclick="refresh()">Actualiser les statuts</button><small id="n"></small></div>
+  <div id="list"></div>
+</div>
+<script>
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const api = (p, b) => fetch('api/' + p, b ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)} : {}).then(r => r.json());
+async function load() {
+  const ps = await api('parcels');
+  document.getElementById('n').textContent = ps.length ? ps.length + ' colis' : '';
+  document.getElementById('list').innerHTML = ps.map(x => `<div class="card">
+    ${x.image ? `<img src="${esc(x.image)}" alt="">` : '<div class="ph">📦</div>'}
+    <div class="mid"><div class="name">${esc(x.desc)}</div>
+      <div class="sub"><span class="tag ${x.status === 'Livré' ? 'ok' : /Problème|Non livré|Expiré/.test(x.status) ? 'pb' : ''}">${esc(x.status)}</span>
+      ${esc(x.shop)} · ${esc(x.info || x.tracking)}</div></div>
+    <button title="Retirer" onclick="rm('${esc(x.tracking)}')">✕</button></div>`).join('') || '<div class="empty">Aucun colis en cours.</div>';
+}
+async function rm(t) { await api('remove', {tracking: t}); load(); }
+async function refresh() { await api('refresh', {}); load(); }
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>
