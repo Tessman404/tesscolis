@@ -150,7 +150,28 @@ def read_mail(entry, uid):
             img, alt = photo_from_html(decode_part(service("imap", "fetch_part", {"entry": entry, "uid": uid, "part": key})))
             break
     shop = re.sub(r"\s*<.*>", "", sender).replace('"', "").strip() or sender
-    return {"subject": subject, "desc": description(subject, text, alt), "image": img, "shop": shop[:40]}
+    return {"subject": subject, "desc": description(subject, text, alt), "image": img, "shop": shop[:40], "text": text}
+
+
+def amazon_info(subject, text):
+    """Mails Amazon sans numéro de transporteur : on suit la commande avec son numéro et l'état écrit dans le mail."""
+    t = subject + "\n" + (text or "")
+    if "amazon" not in t.lower():
+        return None
+    m = re.search(r"\b(\d{3}-\d{7}-\d{7})\b", t)
+    if not m:
+        return None
+    low = re.sub(r"^(\s*(fwd?|tr|re|fw)\s*:\s*)+", "", subject, flags=re.I).lower()
+    if low.startswith("livr") or "a été livré" in low:
+        status = "Livré"
+    elif "en cours de livraison" in low or "arrive aujourd" in low:
+        status = "En livraison"
+    elif "expédié" in low or "expedie" in low or "envoyé" in low:
+        status = "En route"
+    else:
+        return None
+    w = re.search(r"(Livraison prévue [^\n.]{3,40}|Arrive [^\n.]{3,80}|Livraison [a-zé]+ (?:aujourd'hui|demain)[^\n.]{0,40})", text or "", re.I)
+    return {"key": "AMZ-" + m.group(1), "status": status, "info": re.sub(r"\s+", " ", w.group(1)).strip() if w else ""}
 
 
 def poll_mail():
@@ -168,7 +189,29 @@ def poll_mail():
         info = read_mail(entry, uid)
     except Exception as e:
         log("mail :", e)
-        info = {"subject": "", "desc": "Colis", "image": "", "shop": ""}
+        info = {"subject": "", "desc": "Colis", "image": "", "shop": "", "text": ""}
+    if not nums:
+        a = amazon_info(info.get("subject", ""), info.get("text", ""))
+        with LOCK:
+            d = load()
+            d["last_mail"] = val
+            if a:
+                old = next((x for x in d["parcels"] if x["tracking"] == a["key"]), None)
+                if old:
+                    old["status"], old["info"] = a["status"], a["info"] or old.get("info", "")
+                    if info["image"] and not old.get("image"):
+                        old["image"] = info["image"]
+                    if a["status"] == "Livré" and not old.get("delivered"):
+                        old["delivered"] = now().isoformat(timespec="minutes")
+                elif a["status"] != "Livré":
+                    d["parcels"].append({"tracking": a["key"], "desc": info["desc"], "image": info["image"],
+                                         "shop": "Amazon", "subject": info["subject"][:120],
+                                         "added": now().isoformat(timespec="minutes"),
+                                         "status": a["status"], "info": a["info"]})
+            save(d)
+        log("colis Amazon :", a)
+        publish()
+        return
     with LOCK:
         d = load()
         d["last_mail"] = val
@@ -178,7 +221,7 @@ def poll_mail():
                 if info["image"] and not old.get("image"):
                     old["image"] = info["image"]
                 continue
-            d["parcels"].append(dict(info, tracking=n, added=now().isoformat(timespec="minutes"),
+            d["parcels"].append(dict({k: v for k, v in info.items() if k != "text"}, tracking=n, added=now().isoformat(timespec="minutes"),
                                      status="En attente d'infos", info=""))
         save(d)
     log("colis :", nums, info["desc"])
