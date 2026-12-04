@@ -133,7 +133,7 @@ def photo_from_html(h):
 def description(subject, text, alt):
     if alt and len(alt) > 8 and not re.search(r"logo|amazon|vinted|colissimo", alt, re.I):
         return alt[:90]
-    for pat in (r"«\s*([^»]{6,90})\s*»", r"\bpour (?:l'article )?([^\n.]{6,90})", r"Article\s*:\s*([^\n]{4,90})"):
+    for pat in (r"«\s*([^»]{6,90})\s*»", r'"([^"]{6,90})"', r"\bpour (?:l'article )?([^\n.]{6,90})", r"Article\s*:\s*([^\n]{4,90})"):
         m = re.search(pat, subject + "\n" + (text or ""))
         if m:
             return m.group(1).strip()
@@ -153,10 +153,10 @@ def read_mail(entry, uid):
     return {"subject": subject, "desc": description(subject, text, alt), "image": img, "shop": shop[:40], "text": text}
 
 
-def amazon_info(subject, text):
+def amazon_info(subject, text, sender=""):
     """Mails Amazon sans numéro de transporteur : on suit la commande avec son numéro et l'état écrit dans le mail."""
     t = subject + "\n" + (text or "")
-    if "amazon" not in t.lower():
+    if "amazon" not in (t + " " + sender).lower():
         return None
     m = re.search(r"\b(\d{3}-\d{7}-\d{7})\b", t)
     if not m:
@@ -191,7 +191,7 @@ def poll_mail():
         log("mail :", e)
         info = {"subject": "", "desc": "Colis", "image": "", "shop": "", "text": ""}
     if not nums:
-        a = amazon_info(info.get("subject", ""), info.get("text", ""))
+        a = amazon_info(info.get("subject", ""), info.get("text", ""), info.get("shop", ""))
         with LOCK:
             d = load()
             d["last_mail"] = val
