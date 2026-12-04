@@ -143,7 +143,8 @@ def photo_from_html(h):
 def description(subject, text, alt):
     if alt and len(alt) > 8 and not re.search(r"logo|amazon|vinted|colissimo", alt, re.I):
         return alt[:90]
-    for pat in (r"«\s*([^»]{6,90})\s*»", r'"([^"]{6,90})"', r"\bpour (?:l'article )?([^\n.]{6,90})", r"Article\s*:\s*([^\n]{4,90})"):
+    for pat in (r"(?:SHIPMENT )?CONTENTS:\s*([^\n]{4,90})", r"Contenu(?: du colis)?\s*:\s*([^\n]{4,90})",
+                r"«\s*([^»]{6,90})\s*»", r'"([^"]{6,90})"', r"\bpour (?:l'article )?([^\n.]{6,90})", r"Article\s*:\s*([^\n]{4,90})"):
         m = re.search(pat, subject + "\n" + (text or ""))
         if m:
             return m.group(1).strip()
@@ -206,6 +207,11 @@ def read_mail(entry, uid):
             img, alt = photo_from_html(decode_part(service("imap", "fetch_part", {"entry": entry, "uid": uid, "part": key})))
             break
     shop = re.sub(r"\s*<.*>", "", sender).replace('"', "").strip() or sender
+    m = re.search(r"\bFROM:\s*([A-Za-z0-9 .&'-]{2,30})", text or "")
+    if m and "dhl" in (sender + " " + subject).lower():
+        shop = m.group(1).strip().title() + " (DHL)"
+    elif shop.lower().startswith("noreply@") or shop.lower().startswith("no-reply@"):
+        shop = shop.split("@")[1].split(".")[0].upper()
     return {"subject": subject, "desc": description(subject, text, alt), "image": img, "shop": shop[:40], "text": text,
             "arrival": arrival_from_text(subject + " " + text)}
 
