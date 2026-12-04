@@ -207,8 +207,15 @@ def read_mail(entry, uid):
             img, alt = photo_from_html(decode_part(service("imap", "fetch_part", {"entry": entry, "uid": uid, "part": key})))
             break
     shop = re.sub(r"\s*<.*>", "", sender).replace('"', "").strip() or sender
+    # mail transféré par Outlook : la vraie boutique est dans « De : … »
+    if re.search(r"tesson|live\.fr|laposte\.net|gu[ée]rif", shop, re.I):
+        m = re.search(r"^\s*(?:De|From)\s*:\s*\"?([^<\n\"]+?)\"?\s*<([^>]+)>", text or "", re.M)
+        if m:
+            shop = m.group(1).strip()
+            if re.match(r"(no-?reply|ne-pas-repondre)", shop, re.I):
+                shop = m.group(2).split("@")[1].split(".")[0].upper()
     m = re.search(r"\bFROM:\s*([A-Za-z0-9 .&'-]{2,30})", text or "")
-    if m and "dhl" in (sender + " " + subject).lower():
+    if m and "dhl" in (sender + " " + subject + " " + shop).lower():
         shop = m.group(1).strip().title() + " (DHL)"
     elif shop.lower().startswith("noreply@") or shop.lower().startswith("no-reply@"):
         shop = shop.split("@")[1].split(".")[0].upper()
