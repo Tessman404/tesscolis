@@ -329,6 +329,28 @@ class Handler(BaseHTTPRequestHandler):
                 save(d)
             publish()
             return self._send(200, {"ok": True})
+        if p == "/api/add":
+            # colis annoncé par SMS / WhatsApp, sans mail : on l'ajoute à la main
+            n = re.sub(r"\s+", "", str(body.get("tracking") or "")).upper()
+            if not re.fullmatch(r"[A-Z0-9]{8,30}", n):
+                return self._send(400, {"ok": False, "error": "Numéro de suivi invalide"})
+            desc = (str(body.get("desc") or "").strip() or "Colis")[:90]
+            try:
+                if TRACK_ENTRY:
+                    service("seventeentrack", "add_package", {"config_entry_id": TRACK_ENTRY, "package_tracking_number": n,
+                                                              "package_friendly_name": desc})
+            except Exception as e:
+                log("17TRACK ajout :", e)  # déjà suivi : on continue
+            with LOCK:
+                d = load()
+                if not any(x["tracking"] == n for x in d["parcels"]):
+                    d["parcels"].append({"tracking": n, "desc": desc, "image": "", "shop": str(body.get("shop") or "")[:40],
+                                         "subject": "", "added": now().isoformat(timespec="minutes"),
+                                         "status": "En attente d'infos", "info": ""})
+                save(d)
+            threading.Thread(target=lambda: (time.sleep(20), refresh_status()), daemon=True).start()
+            publish()
+            return self._send(200, {"ok": True})
         if p == "/api/refresh":
             refresh_status()
             return self._send(200, {"ok": True})
