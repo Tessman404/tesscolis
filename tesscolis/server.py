@@ -66,6 +66,13 @@ def load():
     for x in d["parcels"]:
         if x.get("tracking", "").startswith("AMZ-") and x.get("info") and not x.get("arrival"):
             x["arrival"], x["info"] = x["info"], ""
+        if x.get("arrival") and x.get("arrival_for") != x["arrival"]:
+            # date calculée une seule fois, le jour où le texte d'arrivée a été lu
+            try:
+                ref = dt.datetime.fromisoformat(x.get("arrival_seen") or x["added"])
+            except ValueError:
+                ref = now()
+            x["arrival_date"], x["arrival_for"] = arrival_date(x["arrival"], ref), x["arrival"]
     return d
 
 
@@ -163,6 +170,33 @@ def arrival_from_text(text):
     return ""
 
 
+MOIS = {"janvier": 1, "février": 2, "fevrier": 2, "mars": 3, "avril": 4, "mai": 5, "juin": 6, "juillet": 7, "août": 8,
+        "aout": 8, "septembre": 9, "octobre": 10, "novembre": 11, "décembre": 12, "decembre": 12}
+
+
+def arrival_date(arrival, ref=None):
+    """Date réelle d'arrivée (AAAA-MM-JJ) à partir du texte, calculée par rapport au jour où le message a été reçu."""
+    if not arrival:
+        return ""
+    ref = (ref or now()).date()
+    a = arrival.lower()
+    m = re.search(r"\b(\d{1,2}) (" + "|".join(MOIS) + r")\b", a)
+    if m:
+        y = ref.year + (1 if MOIS[m.group(2)] < ref.month - 6 else 0)
+        try:
+            return dt.date(y, MOIS[m.group(2)], int(m.group(1))).isoformat()
+        except ValueError:
+            pass
+    if "aujourd" in a:
+        return ref.isoformat()
+    if "demain" in a:
+        return (ref + dt.timedelta(days=1)).isoformat()
+    for i, j in enumerate(JOURS.split("|")):
+        if re.search(r"\b" + j + r"\b", a):
+            return (ref + dt.timedelta(days=(i - ref.weekday()) % 7)).isoformat()
+    return ""
+
+
 def read_mail(entry, uid):
     r = service("imap", "fetch", {"entry": entry, "uid": uid})
     subject, text, sender = r.get("subject", ""), r.get("text", ""), r.get("sender", "")
@@ -231,7 +265,8 @@ def poll_mail():
                 old = next((x for x in d["parcels"] if x["tracking"] == a["key"]), None)
                 if old:
                     old["status"] = a["status"]
-                    old["arrival"] = a["arrival"] or old.get("arrival", "")
+                    if a["arrival"]:
+                        old["arrival"], old["arrival_seen"] = a["arrival"], now().isoformat(timespec="minutes")
                     if info["image"] and not old.get("image"):
                         old["image"] = info["image"]
                     if a["status"] == "Livré" and not old.get("delivered"):
@@ -254,7 +289,7 @@ def poll_mail():
                 if info["image"] and not old.get("image"):
                     old["image"] = info["image"]
                 if info.get("arrival"):
-                    old["arrival"] = info["arrival"]
+                    old["arrival"], old["arrival_seen"] = info["arrival"], now().isoformat(timespec="minutes")
                 continue
             d["parcels"].append(dict({k: v for k, v in info.items() if k != "text"}, tracking=n, added=now().isoformat(timespec="minutes"),
                                      status="En attente d'infos", info=""))
@@ -299,13 +334,14 @@ def publish():
     """sensor.tesscolis = nombre de colis pas encore livrés ; la liste complète est dans l'attribut « colis »."""
     with LOCK:
         d = load()
+        save(d)
     ps = sorted(d["parcels"], key=lambda x: x["added"], reverse=True)
     try:
         ha("POST", "/api/states/sensor.tesscolis", {
             "state": len([x for x in ps if x.get("status") != "Livré"]),
             "attributes": {"friendly_name": "Colis en cours", "icon": "mdi:package-variant-closed",
                            "unit_of_measurement": "colis",
-                           "colis": [{k: x.get(k, "") for k in ("desc", "image", "shop", "status", "info", "arrival", "tracking", "added")}
+                           "colis": [{k: x.get(k, "") for k in ("desc", "image", "shop", "status", "info", "arrival", "arrival_date", "tracking", "added")}
                                      for x in ps]}}, timeout=10)
     except Exception as e:
         log("capteur :", e)
