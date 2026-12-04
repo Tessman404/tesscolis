@@ -63,6 +63,9 @@ def load():
         d = {}
     d.setdefault("parcels", [])
     d.setdefault("last_mail", "")
+    for x in d["parcels"]:
+        if x.get("tracking", "").startswith("AMZ-") and x.get("info") and not x.get("arrival"):
+            x["arrival"], x["info"] = x["info"], ""
     return d
 
 
@@ -141,6 +144,25 @@ def description(subject, text, alt):
     return sub[:90] or "Colis"
 
 
+JOURS = "lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche"
+
+
+def arrival_from_text(text):
+    """Jour / créneau de livraison écrit dans un mail ou un message (« Arrive le mardi », « livré demain entre 9h et 13h »…)."""
+    t = re.sub(r"\s+", " ", text or "")
+    pats = (r"(?:arrive|arrivera|livraison prévue|livré|livrée|sera livré|livraison)\s+(?:le |ce |prévue )?"
+            r"((?:aujourd'hui|demain|" + JOURS + r")(?: \d{1,2}(?: [a-zéû]+\.?)?)?(?: entre \d{1,2}[h:]\d{0,2} et \d{1,2}[h:]?\d{0,2}| dans la tranche horaire suivante ?: ?\d{1,2}:\d{2} ?- ?\d{1,2}:\d{2}| avant \d{1,2}[h:]\d{0,2})?)",
+            r"\b((?:" + JOURS + r") \d{1,2} [a-zéû]+\.?(?: \d{4})?)\b")
+    for pat in pats:
+        m = re.search(pat, t, re.I)
+        if m:
+            a = m.group(1).strip()
+            a = re.sub(r" dans la tranche horaire suivante ?: ?", " entre ", a, flags=re.I)
+            a = re.sub(r"(\d{1,2}:\d{2}) ?- ?(\d{1,2}:\d{2})", r"\1 et \2", a)
+            return a[:1].upper() + a[1:]
+    return ""
+
+
 def read_mail(entry, uid):
     r = service("imap", "fetch", {"entry": entry, "uid": uid})
     subject, text, sender = r.get("subject", ""), r.get("text", ""), r.get("sender", "")
@@ -150,7 +172,8 @@ def read_mail(entry, uid):
             img, alt = photo_from_html(decode_part(service("imap", "fetch_part", {"entry": entry, "uid": uid, "part": key})))
             break
     shop = re.sub(r"\s*<.*>", "", sender).replace('"', "").strip() or sender
-    return {"subject": subject, "desc": description(subject, text, alt), "image": img, "shop": shop[:40], "text": text}
+    return {"subject": subject, "desc": description(subject, text, alt), "image": img, "shop": shop[:40], "text": text,
+            "arrival": arrival_from_text(subject + " " + text)}
 
 
 def amazon_info(subject, text, sender=""):
@@ -171,7 +194,8 @@ def amazon_info(subject, text, sender=""):
     else:
         return None
     w = re.search(r"(Livraison prévue [^\n.]{3,40}|Arrive [^\n.]{3,80}|Livraison [a-zé]+ (?:aujourd'hui|demain)[^\n.]{0,40})", text or "", re.I)
-    return {"key": "AMZ-" + m.group(1), "status": status, "info": re.sub(r"\s+", " ", w.group(1)).strip() if w else ""}
+    return {"key": "AMZ-" + m.group(1), "status": status, "info": "",
+            "arrival": arrival_from_text(t) or (re.sub(r"\s+", " ", w.group(1)).strip() if w else "")}
 
 
 def poll_mail():
@@ -185,8 +209,16 @@ def poll_mail():
         return
     entry, uid, nums = val.split("|", 2)
     nums = [n.strip() for n in nums.split(",") if n.strip()]
+    if entry == "manual":
+        low = uid.lower()
+        carrier = next((c for c in ("Chronopost", "Colissimo", "DPD", "UPS", "DHL", "GLS", "Mondial Relay", "Amazon",
+                                    "Colis Privé", "Relais Colis") if c.lower() in low), "")
+        info = {"subject": "", "desc": f"Colis {carrier}".strip(), "image": "", "shop": carrier, "text": uid,
+                "arrival": arrival_from_text(uid)}
+    else:
+        info = None
     try:
-        info = read_mail(entry, uid)
+        info = info or read_mail(entry, uid)
     except Exception as e:
         log("mail :", e)
         info = {"subject": "", "desc": "Colis", "image": "", "shop": "", "text": ""}
@@ -198,7 +230,8 @@ def poll_mail():
             if a:
                 old = next((x for x in d["parcels"] if x["tracking"] == a["key"]), None)
                 if old:
-                    old["status"], old["info"] = a["status"], a["info"] or old.get("info", "")
+                    old["status"] = a["status"]
+                    old["arrival"] = a["arrival"] or old.get("arrival", "")
                     if info["image"] and not old.get("image"):
                         old["image"] = info["image"]
                     if a["status"] == "Livré" and not old.get("delivered"):
@@ -207,7 +240,7 @@ def poll_mail():
                     d["parcels"].append({"tracking": a["key"], "desc": info["desc"], "image": info["image"],
                                          "shop": "Amazon", "subject": info["subject"][:120],
                                          "added": now().isoformat(timespec="minutes"),
-                                         "status": a["status"], "info": a["info"]})
+                                         "status": a["status"], "info": "", "arrival": a["arrival"]})
             save(d)
         log("colis Amazon :", a)
         publish()
@@ -220,6 +253,8 @@ def poll_mail():
             if old:
                 if info["image"] and not old.get("image"):
                     old["image"] = info["image"]
+                if info.get("arrival"):
+                    old["arrival"] = info["arrival"]
                 continue
             d["parcels"].append(dict({k: v for k, v in info.items() if k != "text"}, tracking=n, added=now().isoformat(timespec="minutes"),
                                      status="En attente d'infos", info=""))
@@ -249,6 +284,7 @@ def refresh_status():
                 x["info"] = p.get("info_text") or ""
                 if x["status"] == "Livré" and not x.get("delivered"):
                     x["delivered"] = now().isoformat(timespec="minutes")
+                    x["arrival"] = ""
             if x.get("delivered") and now() - dt.datetime.fromisoformat(x["delivered"]) > dt.timedelta(days=2):
                 continue
             if now() - dt.datetime.fromisoformat(x["added"]) > dt.timedelta(days=60):
@@ -269,7 +305,7 @@ def publish():
             "state": len([x for x in ps if x.get("status") != "Livré"]),
             "attributes": {"friendly_name": "Colis en cours", "icon": "mdi:package-variant-closed",
                            "unit_of_measurement": "colis",
-                           "colis": [{k: x.get(k, "") for k in ("desc", "image", "shop", "status", "info", "tracking", "added")}
+                           "colis": [{k: x.get(k, "") for k in ("desc", "image", "shop", "status", "info", "arrival", "tracking", "added")}
                                      for x in ps]}}, timeout=10)
     except Exception as e:
         log("capteur :", e)

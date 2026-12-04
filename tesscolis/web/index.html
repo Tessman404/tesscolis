@@ -41,6 +41,7 @@ async function load() {
   document.getElementById('list').innerHTML = ps.map(x => `<div class="card">
     ${x.image ? `<img src="${esc(x.image)}" alt="">` : '<div class="ph">📦</div>'}
     <div class="mid"><div class="name">${esc(x.desc)}</div>
+      ${x.arrival ? `<div style="color:#fde68a;font-weight:700;margin-top:4px">📅 ${esc(x.arrival)}</div>` : ''}
       <div class="sub"><span class="tag ${x.status === 'Livré' ? 'ok' : /Problème|Non livré|Expiré/.test(x.status) ? 'pb' : ''}">${esc(x.status)}</span>
       ${esc(x.shop)} · ${esc(x.info || x.tracking)}</div></div>
     <button title="Retirer" onclick="rm('${esc(x.tracking)}')">✕</button></div>`).join('') || '<div class="empty">Aucun colis en cours.</div>';
