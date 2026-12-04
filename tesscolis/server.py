@@ -317,6 +317,12 @@ def refresh_status():
             if p:
                 x["status"] = STATUS_FR.get(p.get("status"), p.get("status") or x["status"])
                 x["info"] = p.get("info_text") or ""
+                il = x["info"].lower()
+                # 17TRACK range « en livraison » et « en point relais » dans le même état : le texte tranche
+                if x["status"] in ("À retirer", "En route") and re.search(r"en cours de livraison|livreur|out for delivery", il):
+                    x["status"] = "En livraison"
+                elif x["status"] == "À retirer" and not re.search(r"retir|relais|pickup|consigne|bureau|agence|point", il):
+                    x["status"] = "En livraison"
                 if x["status"] == "Livré" and not x.get("delivered"):
                     x["delivered"] = now().isoformat(timespec="minutes")
                     x["arrival"] = ""
