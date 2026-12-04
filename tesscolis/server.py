@@ -157,10 +157,12 @@ JOURS = "lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche"
 
 def arrival_from_text(text):
     """Jour / créneau de livraison écrit dans un mail ou un message (« Arrive le mardi », « livré demain entre 9h et 13h »…)."""
-    t = re.sub(r"\s+", " ", text or "")
+    # les en-têtes des mails transférés (« Envoyé : vendredi 4 décembre… ») ne sont pas des dates de livraison
+    t = re.sub(r"(?im)^\s*(envoy[ée]|date|sent|re[çc]u)\s*:.*$", " ", text or "")
+    t = re.sub(r"\s+", " ", t)
     pats = (r"(?:arrive|arrivera|livraison prévue|sera livr[ée]e?|livr[ée]e?|livraison)\s+(?:le |ce |prévue )?"
             r"((?:aujourd'hui|demain|" + JOURS + r")(?: \d{1,2}(?: [a-zéû]+\.?)?)?(?:\.? entre \d{1,2}[h:]\d{0,2} et \d{1,2}[h:]?\d{0,2}| dans la tranche horaire suivante ?: ?\d{1,2}:\d{2} ?- ?\d{1,2}:\d{2}| avant \d{1,2}[h:]\d{0,2})?)",
-            r"\b((?:" + JOURS + r") \d{1,2} [a-zéû]+\.?(?: \d{4})?)\b")
+            r"(?:livr|arriv|prévu|retrait|disponible)[^.]{0,40}?\b((?:" + JOURS + r") \d{1,2} [a-zéû]+\.?(?: \d{4})?)\b")
     for pat in pats:
         m = re.search(pat, t, re.I)
         if m:
