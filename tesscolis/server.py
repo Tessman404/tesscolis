@@ -231,20 +231,42 @@ def amazon_info(subject, text, sender=""):
     if "amazon" not in (t + " " + sender).lower():
         return None
     m = re.search(r"\b(\d{3}-\d{7}-\d{7})\b", t)
-    if not m:
+    # mail du transporteur (Colis Privé…) pour un colis Amazon : pas de n° de commande, on le rattache plus tard
+    carrier = re.search(r"numColis=(\d{10,20})", t) or re.search(r"AMAZON\s+((?:\d[\s]?){10,20})\b", t)
+    if not m and not carrier:
         return None
     low = re.sub(r"^(\s*(fwd?|tr|re|fw)\s*:\s*)+", "", subject, flags=re.I).lower()
     if low.startswith("livr") or "a été livré" in low:
         status = "Livré"
-    elif "en cours de livraison" in low or "arrive aujourd" in low:
+    elif "en cours de livraison" in low or "arrive aujourd" in low or re.search(r"livr[ée]e? aujourd", t, re.I):
         status = "En livraison"
     elif "expédié" in low or "expedie" in low or "envoyé" in low:
         status = "En route"
     else:
         return None
     w = re.search(r"(Livraison prévue [^\n.]{3,40}|Arrive [^\n.]{3,80}|Livraison [a-zé]+ (?:aujourd'hui|demain)[^\n.]{0,40})", text or "", re.I)
-    return {"key": "AMZ-" + m.group(1), "status": status, "info": "",
+    return {"key": "AMZ-" + m.group(1) if m else None, "status": status, "info": "",
+            "carrier": re.sub(r"\s", "", carrier.group(1)) if carrier else "",
             "arrival": arrival_from_text(t) or (re.sub(r"\s+", " ", w.group(1)).strip() if w else "")}
+
+
+def amazon_match(d):
+    """Colis Amazon pas encore livré auquel rattacher un mail de transporteur : celui attendu le plus tôt."""
+    ps = [x for x in d["parcels"] if x["tracking"].startswith("AMZ-") and x.get("status") != "Livré"]
+    return min(ps, key=lambda x: (x.get("arrival_date") or "9999", x["added"])) if ps else None
+
+
+def track_add(num, name):
+    try:
+        if TRACK_ENTRY:
+            service("seventeentrack", "add_package", {"config_entry_id": TRACK_ENTRY, "package_tracking_number": num,
+                                                      "package_friendly_name": name[:60]})
+    except Exception as e:
+        log("17TRACK ajout :", e)  # déjà suivi : on continue
+
+
+def set_arrival(x, text):
+    x["arrival"], x["arrival_seen"], x["arrival_for"] = text, now().isoformat(timespec="minutes"), ""
 
 
 def poll_mail():
@@ -277,16 +299,19 @@ def poll_mail():
             d = load()
             d["last_mail"] = val
             if a:
-                old = next((x for x in d["parcels"] if x["tracking"] == a["key"]), None)
+                old = next((x for x in d["parcels"] if x["tracking"] == a["key"]), None) if a["key"] else amazon_match(d)
+                if old and a.get("carrier") and old.get("carrier") != a["carrier"]:
+                    old["carrier"] = a["carrier"]  # suivi régulier par 17TRACK avec le n° du transporteur
+                    track_add(a["carrier"], old.get("desc") or "Colis Amazon")
                 if old:
                     old["status"] = a["status"]
                     if a["arrival"]:
-                        old["arrival"], old["arrival_seen"] = a["arrival"], now().isoformat(timespec="minutes")
+                        set_arrival(old, a["arrival"])
                     if info["image"] and not old.get("image"):
                         old["image"] = info["image"]
                     if a["status"] == "Livré" and not old.get("delivered"):
                         old["delivered"] = now().isoformat(timespec="minutes")
-                elif a["status"] != "Livré":
+                elif a["key"] and a["status"] != "Livré":
                     d["parcels"].append({"tracking": a["key"], "desc": info["desc"], "image": info["image"],
                                          "shop": "Amazon", "subject": info["subject"][:120],
                                          "added": now().isoformat(timespec="minutes"),
@@ -304,7 +329,7 @@ def poll_mail():
                 if info["image"] and not old.get("image"):
                     old["image"] = info["image"]
                 if info.get("arrival"):
-                    old["arrival"], old["arrival_seen"] = info["arrival"], now().isoformat(timespec="minutes")
+                    set_arrival(old, info["arrival"])
                 continue
             d["parcels"].append(dict({k: v for k, v in info.items() if k != "text"}, tracking=n, added=now().isoformat(timespec="minutes"),
                                      status="En attente d'infos", info=""))
@@ -328,7 +353,7 @@ def refresh_status():
         d = load()
         keep = []
         for x in d["parcels"]:
-            p = pk.get(x["tracking"])
+            p = pk.get(x["tracking"]) or pk.get(x.get("carrier") or "-")
             if p:
                 x["status"] = STATUS_FR.get(p.get("status"), p.get("status") or x["status"])
                 x["info"] = p.get("info_text") or ""
@@ -338,6 +363,9 @@ def refresh_status():
                     x["status"] = "En livraison"
                 elif x["status"] == "À retirer" and not re.search(r"retir|relais|pickup|consigne|bureau|agence|point", il):
                     x["status"] = "En livraison"
+                if x["status"] == "En livraison" and not (x.get("arrival", "").lower().startswith("aujourd")
+                                                          and x.get("arrival_date") == now().date().isoformat()):
+                    set_arrival(x, "Aujourd'hui")  # le livreur l'a : le jour d'arrivée devient aujourd'hui
                 if x["status"] == "Livré" and not x.get("delivered"):
                     x["delivered"] = now().isoformat(timespec="minutes")
                     x["arrival"] = ""
