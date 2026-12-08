@@ -38,7 +38,8 @@ except (OSError, ValueError):
 
 IMG_SKIP = ("logo", "icon", "pixel", "spacer", "tracking", "facebook", "instagram", "twitter", "youtube", "tiktok",
             "pinterest", "linkedin", "badge", "appstore", "app-store", "google-play", "googleplay", "banner", "header",
-            "footer", "social", "arrow", "picto", "/open", "beacon", "1x1", "blank", "gstatic", "star")
+            "footer", "social", "arrow", "picto", "/open", "beacon", "1x1", "blank", "gstatic", "star",
+            "download-android", "download-ios", "android", "ios.png", "apple-store")
 PRODUCT_HOSTS = ("media-amazon.com/images/i/", "images-amazon", "vinted.net", "cdiscount", "alicdn", "temu", "kwcdn",
                  "leroymerlin", "fnac-static", "boulanger", "decathlon", "shein", "ltwebstatic", "zalando", "ztat",
                  "leboncoin", "gemo", "bambulab")
@@ -141,7 +142,8 @@ def photo_from_html(h):
 
 
 def description(subject, text, alt):
-    if alt and len(alt) > 8 and not re.search(r"logo|amazon|vinted|colissimo", alt, re.I):
+    if alt and len(alt) > 8 and not re.search(r"logo|amazon|vinted|colissimo|google play|app ?store|t[ée]l[ée]charg|download|"
+                                               r"disponible sur|facebook|instagram|youtube|suivez|appli", alt, re.I):
         return alt[:90]
     for pat in (r"(?:SHIPMENT )?CONTENTS:\s*([^\n]{4,90})", r"Contenu(?: du colis)?\s*:\s*([^\n]{4,90})",
                 r"«\s*([^»]{6,90})\s*»", r'"([^"]{6,90})"', r"\bpour (?:l'article )?([^\n.]{6,90})", r"Article\s*:\s*([^\n]{4,90})"):
@@ -353,7 +355,7 @@ def refresh_status():
         d = load()
         keep = []
         for x in d["parcels"]:
-            p = pk.get(x["tracking"]) or pk.get(x.get("carrier") or "-")
+            p = None if x.get("manual_delivered") else (pk.get(x["tracking"]) or pk.get(x.get("carrier") or "-"))
             if p:
                 x["status"] = STATUS_FR.get(p.get("status"), p.get("status") or x["status"])
                 x["info"] = p.get("info_text") or ""
@@ -448,6 +450,24 @@ class Handler(BaseHTTPRequestHandler):
                 d = load()
                 d["parcels"] = [x for x in d["parcels"] if x["tracking"] != body.get("tracking")]
                 save(d)
+            publish()
+            return self._send(200, {"ok": True})
+        if p == "/api/received":
+            # colis reçu alors que 17TRACK ne suit pas le transporteur (DHL Express…) : marqué livré à la main
+            with LOCK:
+                d = load()
+                for x in d["parcels"]:
+                    if x["tracking"] == body.get("tracking"):
+                        x["status"], x["info"] = "Livré", "Reçu"
+                        x["delivered"] = x.get("delivered") or now().isoformat(timespec="minutes")
+                        x["manual_delivered"] = True
+                save(d)
+            try:
+                if TRACK_ENTRY and not str(body.get("tracking", "")).startswith("AMZ-"):
+                    service("seventeentrack", "archive_package", {"config_entry_id": TRACK_ENTRY,
+                                                                  "package_tracking_number": body.get("tracking")})
+            except Exception as e:
+                log("17TRACK archivage :", e)
             publish()
             return self._send(200, {"ok": True})
         if p == "/api/add":

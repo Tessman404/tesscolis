@@ -1,5 +1,5 @@
 name: Tesscolis
-version: "1.4.5"
+version: "1.4.6"
 slug: tesscolis
 description: Colis en cours (nom de l'article, photo, statut 17TRACK) lus dans les mails d'expédition
 arch: [aarch64, amd64]

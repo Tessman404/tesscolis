@@ -44,6 +44,7 @@ async function load() {
       ${x.arrival ? `<div style="color:#fde68a;font-weight:700;margin-top:4px">📅 ${esc(x.arrival)}</div>` : ''}
       <div class="sub"><span class="tag ${x.status === 'Livré' ? 'ok' : /Problème|Non livré|Expiré/.test(x.status) ? 'pb' : ''}">${esc(x.status)}</span>
       ${esc(x.shop)} · ${esc(x.info || x.tracking)}</div></div>
+    ${x.status !== 'Livré' ? `<button title="Je l'ai reçu" onclick="got('${esc(x.tracking)}')" style="background:#166534;color:#dcfce7">Reçu ✓</button>` : ''}
     <button title="Retirer" onclick="rm('${esc(x.tracking)}')">✕</button></div>`).join('') || '<div class="empty">Aucun colis en cours.</div>';
 }
 async function add() {
@@ -51,6 +52,7 @@ async function add() {
   if (!r.ok) { alert(r.error || 'Erreur'); return; }
   document.getElementById('t').value = ''; document.getElementById('d').value = ''; load();
 }
+async function got(t) { await api('received', {tracking: t}); load(); }
 async function rm(t) { await api('remove', {tracking: t}); load(); }
 async function refresh() { await api('refresh', {}); load(); }
 load(); setInterval(load, 60000);
