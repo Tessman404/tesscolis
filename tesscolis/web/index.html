@@ -44,13 +44,20 @@ async function load() {
       ${x.arrival ? `<div style="color:#fde68a;font-weight:700;margin-top:4px">📅 ${esc(x.arrival)}</div>` : ''}
       <div class="sub"><span class="tag ${x.status === 'Livré' ? 'ok' : /Problème|Non livré|Expiré/.test(x.status) ? 'pb' : ''}">${esc(x.status)}</span>
       ${esc(x.shop)} · ${esc(x.info || x.tracking)}</div></div>
-    <button title="Je l'ai reçu : le retirer" onclick="got('${esc(x.tracking)}')" style="background:#166534;color:#dcfce7">Reçu ✓</button>
-    <button title="Retirer" onclick="rm('${esc(x.tracking)}')">✕</button></div>`).join('') || '<div class="empty">Aucun colis en cours.</div>';
+    <button title="Je l'ai reçu : le retirer" onclick="ask(this, () => got('${esc(x.tracking)}'))" style="background:#166534;color:#dcfce7">Reçu ✓</button>
+    <button title="Retirer" onclick="ask(this, () => rm('${esc(x.tracking)}'))">✕</button></div>`).join('') || '<div class="empty">Aucun colis en cours.</div>';
 }
 async function add() {
   const r = await api('add', {tracking: document.getElementById('t').value, desc: document.getElementById('d').value});
   if (!r.ok) { alert(r.error || 'Erreur'); return; }
   document.getElementById('t').value = ''; document.getElementById('d').value = ''; load();
+}
+// 1er toucher : demande de confirmation sur le bouton ; 2e toucher dans les 5 s : action
+function ask(b, f) {
+  if (b.dataset.ok) { f(); return; }
+  const txt = b.textContent, bg = b.style.background, col = b.style.color;
+  b.dataset.ok = '1'; b.textContent = 'Confirmer ?'; b.style.background = '#b91c1c'; b.style.color = '#fff';
+  setTimeout(() => { delete b.dataset.ok; b.textContent = txt; b.style.background = bg; b.style.color = col; }, 5000);
 }
 async function got(t) { await api('received', {tracking: t}); load(); }
 async function rm(t) { await api('remove', {tracking: t}); load(); }
