@@ -453,14 +453,10 @@ class Handler(BaseHTTPRequestHandler):
             publish()
             return self._send(200, {"ok": True})
         if p == "/api/received":
-            # colis reçu alors que 17TRACK ne suit pas le transporteur (DHL Express…) : marqué livré à la main
+            # « Reçu ✓ » : le colis est retiré tout de suite de la liste (et archivé dans 17TRACK)
             with LOCK:
                 d = load()
-                for x in d["parcels"]:
-                    if x["tracking"] == body.get("tracking"):
-                        x["status"], x["info"] = "Livré", "Reçu"
-                        x["delivered"] = x.get("delivered") or now().isoformat(timespec="minutes")
-                        x["manual_delivered"] = True
+                d["parcels"] = [x for x in d["parcels"] if x["tracking"] != body.get("tracking")]
                 save(d)
             try:
                 if TRACK_ENTRY and not str(body.get("tracking", "")).startswith("AMZ-"):
